@@ -1236,6 +1236,17 @@ export default function PurchasePage() {
         return;
     }
 
+    const zeroQtyItems = parsedItems.filter(item => !item.calculatedQty || item.calculatedQty <= 0);
+    if (zeroQtyItems.length > 0) {
+        const itemNames = zeroQtyItems.map(item => item.apiSku || item.brandName).join(', ');
+        toast({
+            variant: "destructive",
+            title: "Validation Error",
+            description: `Some items have 0 quantity (${itemNames}). Please enter a valid quantity or remove them before submitting.`,
+        });
+        return;
+    }
+
     if (!validateDuplicates()) {
         return;
     }
