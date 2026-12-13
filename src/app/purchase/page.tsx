@@ -71,6 +71,7 @@ interface PurchaseItem {
   itemPrice?: number;
   taxRate?: number;
   customTaxPercent?: number;
+  customPackQty?: number;
   totalValue: string;
   numericTotalValue: number;
   matchStatus: 'found' | 'not found';
@@ -646,11 +647,12 @@ export default function PurchasePage() {
     rate: string | number | undefined,
     packSize: string,
     taxRate: number = 2.20,
-    customTaxPercent?: number
+    customTaxPercent?: number,
+    customPackQty?: number
   ): number => {
     const avNum = typeof addedValue === 'number' ? addedValue : (parseFloat(String(addedValue || '').replace(/,/g, '')) || 0);
     const rateNum = typeof rate === 'number' ? rate : (parseFloat(String(rate || '').replace(/,/g, '')) || 0);
-    const packSizeNum = getPackSizeNumber(packSize);
+    const packSizeNum = (typeof customPackQty === 'number' && customPackQty > 0) ? customPackQty : getPackSizeNumber(packSize);
 
     if (packSizeNum <= 0) return 0;
     if (avNum === 0 && rateNum === 0) return 0;
@@ -672,11 +674,11 @@ export default function PurchasePage() {
     return (base * 0.02) + base + 10.20;
   };
 
-  const getCalculatedQty = (packSize: string, caseQtyVal: string | number): number => {
+  const getCalculatedQty = (packSize: string, caseQtyVal: string | number, customPackQty?: number): number => {
     let calculatedQty = 0;
     const caseQtyStr = typeof caseQtyVal === 'number' ? caseQtyVal.toString() : caseQtyVal;
     if (caseQtyStr && caseQtyStr.trim() !== '') {
-        const packSizeNum = getPackSizeNumber(packSize);
+        const packSizeNum = (typeof customPackQty === 'number' && customPackQty > 0) ? customPackQty : getPackSizeNumber(packSize);
         const qtyTrimmed = caseQtyStr.trim();
         if (qtyTrimmed.includes('.')) {
             const parts = qtyTrimmed.split('.');
@@ -823,7 +825,7 @@ export default function PurchasePage() {
         const item = newItems[index];
 
         const parsedPercent = isNaN(newPercent) ? 0 : newPercent;
-        const newItemPrice = calculateItemPrice(item.addedValue, item.rate, item.packSize, item.taxRate, parsedPercent);
+        const newItemPrice = calculateItemPrice(item.addedValue, item.rate, item.packSize, item.taxRate, parsedPercent, item.customPackQty);
         const unitPrice = newItemPrice > 0 ? newItemPrice : (item.matchedProduct?.purchasePrice || 0);
         const newNumericTotalValue = unitPrice * item.calculatedQty;
 
@@ -842,6 +844,42 @@ export default function PurchasePage() {
     });
   };
 
+  const handlePackQtyChange = (index: number, newPackQtyStr: string) => {
+    const newPackQty = parseInt(newPackQtyStr, 10);
+
+    setParsedItems(prevItems => {
+        const newItems = [...prevItems];
+        const item = newItems[index];
+
+        if (isNaN(newPackQty) || newPackQty <= 0) {
+            newItems[index] = {
+                ...item,
+                customPackQty: 0,
+            };
+            return newItems;
+        }
+
+        const newCalculatedQty = getCalculatedQty(item.packSize, item.qty, newPackQty);
+        const newItemPrice = calculateItemPrice(item.addedValue, item.rate, item.packSize, item.taxRate, item.customTaxPercent, newPackQty);
+        const unitPrice = newItemPrice > 0 ? newItemPrice : (item.matchedProduct?.purchasePrice || 0);
+        const newNumericTotalValue = unitPrice * newCalculatedQty;
+
+        newItems[index] = {
+            ...item,
+            customPackQty: newPackQty,
+            calculatedQty: newCalculatedQty,
+            itemPrice: newItemPrice,
+            numericTotalValue: newNumericTotalValue,
+            totalValue: new Intl.NumberFormat('en-IN', {
+                style: 'currency',
+                currency: 'INR',
+            }).format(newNumericTotalValue),
+        };
+
+        return newItems;
+    });
+  };
+
   const handleBottleQtyChange = (index: number, newBottleQtyStr: string) => {
     const newBottleQty = parseFloat(newBottleQtyStr);
     if (isNaN(newBottleQty)) return;
@@ -850,7 +888,7 @@ export default function PurchasePage() {
         const newItems = [...prevItems];
         const item = newItems[index];
 
-        const packSizeNum = getPackSizeNumber(item.packSize);
+        const packSizeNum = (item.customPackQty && item.customPackQty > 0) ? item.customPackQty : getPackSizeNumber(item.packSize);
         let newCaseQtyStr = '0';
         if (packSizeNum > 0) {
             const wholeCases = Math.floor(newBottleQty / packSizeNum);
@@ -889,7 +927,8 @@ export default function PurchasePage() {
     const matchedItem = itemsToMerge.find(it => it.matchStatus === 'found') || baseItem;
     const itemWithPrice = itemsToMerge.find(it => it.itemPrice && it.itemPrice > 0) || matchedItem;
 
-    const packSizeNum = getPackSizeNumber(baseItem.packSize);
+    const customPackQty = itemWithPrice.customPackQty ?? baseItem.customPackQty;
+    const packSizeNum = (customPackQty && customPackQty > 0) ? customPackQty : getPackSizeNumber(baseItem.packSize);
 
     let totalBottles = 0;
     let newCaseQtyStr = '0';
@@ -933,6 +972,7 @@ export default function PurchasePage() {
       itemPrice: unitPrice > 0 ? unitPrice : baseItem.itemPrice,
       taxRate: itemWithPrice.taxRate ?? baseItem.taxRate,
       customTaxPercent: itemWithPrice.customTaxPercent ?? baseItem.customTaxPercent,
+      customPackQty,
       numericTotalValue,
       totalValue,
     };
@@ -1108,9 +1148,9 @@ export default function PurchasePage() {
     const skuParts = selectedProduct.SKU.split('-');
     const newPackSize = skuParts[skuParts.length - 1] || originalItem?.packSize || '';
 
-    const newCalculatedQty = getCalculatedQty(newPackSize, originalItem?.qty || '0');
+    const newCalculatedQty = getCalculatedQty(newPackSize, originalItem?.qty || '0', originalItem?.customPackQty);
     const newTaxRate = getItemTaxRate(selectedProduct.SKU, originalItem?.tasmacBrandName, selectedProduct.SKU, selectedProduct);
-    const newItemPrice = calculateItemPrice(originalItem?.addedValue, originalItem?.rate, newPackSize, newTaxRate, originalItem?.customTaxPercent);
+    const newItemPrice = calculateItemPrice(originalItem?.addedValue, originalItem?.rate, newPackSize, newTaxRate, originalItem?.customTaxPercent, originalItem?.customPackQty);
     
     const unitPrice = newItemPrice > 0 ? newItemPrice : (selectedProduct.purchasePrice || 0);
     const newNumericTotalValue = unitPrice * newCalculatedQty;
@@ -1123,6 +1163,7 @@ export default function PurchasePage() {
         itemPrice: newItemPrice,
         taxRate: newTaxRate,
         customTaxPercent: originalItem?.customTaxPercent,
+        customPackQty: originalItem?.customPackQty,
         numericTotalValue: newNumericTotalValue,
         totalValue: new Intl.NumberFormat('en-IN', {
             style: 'currency',
@@ -2740,18 +2781,33 @@ export default function PurchasePage() {
                                       </TableCell>
                                       <TableCell className="text-right">
                                         {isZeroAV ? (
-                                          <div className="flex items-center justify-end gap-1">
-                                            <Input
-                                              type="number"
-                                              step="0.1"
-                                              value={item.customTaxPercent !== undefined ? item.customTaxPercent : 58}
-                                              onChange={(e) => handleTaxPercentChange(index, e.target.value)}
-                                              onWheel={(e) => e.currentTarget.blur()}
-                                              className="text-right h-8 w-16 px-1.5 py-0.5 text-xs font-semibold bg-amber-50/60 dark:bg-amber-950/40 border-amber-300 dark:border-amber-700 focus-visible:ring-amber-500"
-                                              title="Edit Tax % for 0.00 Added Value item"
-                                              disabled={isSubmitting}
-                                            />
-                                            <span className="text-xs font-medium text-amber-700 dark:text-amber-400">%</span>
+                                          <div className="flex items-center justify-end gap-1.5">
+                                            <div className="flex items-center gap-0.5">
+                                              <Input
+                                                type="number"
+                                                step="0.1"
+                                                value={item.customTaxPercent !== undefined ? item.customTaxPercent : 58}
+                                                onChange={(e) => handleTaxPercentChange(index, e.target.value)}
+                                                onWheel={(e) => e.currentTarget.blur()}
+                                                className="text-right h-8 w-14 px-1.5 py-0.5 text-xs font-semibold bg-amber-50/60 dark:bg-amber-950/40 border-amber-300 dark:border-amber-700 focus-visible:ring-amber-500"
+                                                title="Edit Tax % for 0.00 Added Value item"
+                                                disabled={isSubmitting}
+                                              />
+                                              <span className="text-xs font-medium text-amber-700 dark:text-amber-400">%</span>
+                                            </div>
+                                            <div className="flex items-center gap-0.5">
+                                              <Input
+                                                type="number"
+                                                min="1"
+                                                value={item.customPackQty === 0 ? '' : (item.customPackQty ?? getPackSizeNumber(item.packSize))}
+                                                onChange={(e) => handlePackQtyChange(index, e.target.value)}
+                                                onWheel={(e) => e.currentTarget.blur()}
+                                                className="text-right h-8 w-12 px-1.5 py-0.5 text-xs font-semibold bg-amber-50/60 dark:bg-amber-950/40 border-amber-300 dark:border-amber-700 focus-visible:ring-amber-500"
+                                                title="Edit Bottles per Case for 0.00 Added Value item"
+                                                disabled={isSubmitting}
+                                              />
+                                              <span className="text-[11px] font-medium text-amber-700 dark:text-amber-400">/cs</span>
+                                            </div>
                                           </div>
                                         ) : (
                                           <span className="text-xs text-muted-foreground font-medium">
@@ -2814,7 +2870,7 @@ export default function PurchasePage() {
                                                   <span className="text-muted-foreground">Tax Applied:</span>
                                                   <span className="font-mono font-medium">
                                                     {isZeroAV
-                                                      ? `${item.customTaxPercent ?? 58}% (on Rate)`
+                                                      ? `${item.customTaxPercent ?? 58}% (on Rate, ${(item.customPackQty && item.customPackQty > 0) ? item.customPackQty : getPackSizeNumber(item.packSize)}/cs)`
                                                       : `${item.taxRate ? (item.taxRate * 100).toFixed(0) : '220'}% (on AV)`}
                                                   </span>
                                                 </div>
