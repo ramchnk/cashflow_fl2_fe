@@ -24,7 +24,7 @@ import { Checkbox } from '@/components/ui/checkbox';
 import { Calendar } from '@/components/ui/calendar';
 import { Progress } from '@/components/ui/progress';
 import Link from 'next/link';
-import { CalendarIcon, Sheet, Check, ChevronsUpDown, Loader2, KeyRound, Database, Trash2, RefreshCw, ArrowUpRight, ArrowDownRight, AlertCircle, Save, Layers, GitMerge } from 'lucide-react';
+import { CalendarIcon, Sheet, Check, ChevronsUpDown, Loader2, KeyRound, Database, Trash2, RefreshCw, ArrowUpRight, ArrowDownRight, AlertCircle, Save, Layers, GitMerge, Plus } from 'lucide-react';
 import {
   Tooltip,
   TooltipContent,
@@ -175,6 +175,19 @@ export default function PurchasePage() {
   const [isUpdatingAllPrices, setIsUpdatingAllPrices] = useState(false);
   const [updateAllProgress, setUpdateAllProgress] = useState({ current: 0, total: 0 });
   const [updateOnlyChangedPrices, setUpdateOnlyChangedPrices] = useState(true);
+
+  const [createProductRowIndex, setCreateProductRowIndex] = useState<number | null>(null);
+  const [isCreatingProduct, setIsCreatingProduct] = useState(false);
+  const [newProductForm, setNewProductForm] = useState({
+    SKU: '',
+    category: 'Liquor',
+    brand: '',
+    size: '',
+    purchasePrice: '',
+    salePrice: '',
+    profitAmount: '',
+    stock: '0',
+  });
 
   // Load saved credentials / cookies / routing preference on mount
   useEffect(() => {
@@ -1146,7 +1159,7 @@ export default function PurchasePage() {
     }
 
     const skuParts = selectedProduct.SKU.split('-');
-    const newPackSize = skuParts[skuParts.length - 1] || originalItem?.packSize || '';
+    const newPackSize = (skuParts.length > 1 ? skuParts[skuParts.length - 1] : '') || originalItem?.packSize || '';
 
     const newCalculatedQty = getCalculatedQty(newPackSize, originalItem?.qty || '0', originalItem?.customPackQty);
     const newTaxRate = getItemTaxRate(selectedProduct.SKU, originalItem?.tasmacBrandName, selectedProduct.SKU, selectedProduct);
@@ -1203,6 +1216,194 @@ export default function PurchasePage() {
         items: itemsToMerge,
         mergedPreview: preview,
       });
+    }
+  };
+
+  const handleOpenCreateProduct = (index: number) => {
+    const item = parsedItems[index];
+    if (!item) return;
+
+    const rawName = (item.tasmacBrandName || item.brandName || '').trim();
+    const upperName = rawName.toUpperCase();
+    const cleanSize = (item.packSize || '').toUpperCase().replace(/\s+/g, '');
+
+    let category = 'Liquor';
+    if (/\b(BEER|LAGER|DRAUGHT|ALE|STOUT|PILSNER)\b/i.test(upperName) || upperName.includes('BEER')) {
+      category = 'Beer';
+    } else if (/\b(WINE|PORT)\b/i.test(upperName) || upperName.includes('WINE')) {
+      category = 'Wine';
+    }
+
+    let brand = '';
+    if (upperName.includes('BRANDY')) brand = 'BRANDY';
+    else if (upperName.includes('WHISKY') || upperName.includes('WHISKEY') || upperName.includes('SCOTCH')) brand = 'WHISKY';
+    else if (upperName.includes('RUM')) brand = 'RUM';
+    else if (upperName.includes('VODKA')) brand = 'VODKA';
+    else if (upperName.includes('GIN')) brand = 'GIN';
+    else if (upperName.includes('BEER')) brand = 'BEER';
+    else if (upperName.includes('WINE')) brand = 'WINE';
+
+    const defaultPurchasePrice = item.itemPrice && item.itemPrice > 0 ? item.itemPrice.toFixed(2) : '';
+
+    setNewProductForm({
+      SKU: rawName,
+      category,
+      brand,
+      size: cleanSize,
+      purchasePrice: defaultPurchasePrice,
+      salePrice: '',
+      profitAmount: '',
+      stock: '0',
+    });
+    setCreateProductRowIndex(index);
+  };
+
+  const salePriceSuggestion = useMemo(() => {
+    if (createProductRowIndex === null || !productMaster?.productList?.length) return null;
+
+    const normalizeBaseName = (str: string) =>
+      str
+        .toUpperCase()
+        .replace(/[-_]/g, ' ')
+        .replace(/\b\d+\s*(ML|LTR|L)\b/gi, '')
+        .replace(/[^A-Z0-9\s]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    const targetBase = normalizeBaseName(newProductForm.SKU);
+    const targetMl = parseInt(extractMl(newProductForm.size), 10);
+    if (!targetBase || !targetMl || isNaN(targetMl)) return null;
+
+    for (const p of productMaster.productList) {
+      if (!p?.SKU) continue;
+      const pBase = normalizeBaseName(p.SKU);
+      if (pBase !== targetBase) continue;
+
+      const sourceMlStr = extractMl(p.details?.[0]?.size || p.size || p.SKU);
+      const sourceMl = parseInt(sourceMlStr, 10);
+      if (!sourceMl || isNaN(sourceMl) || sourceMl === targetMl) continue;
+
+      const rawSalePrice =
+        p.salePrice ??
+        p.sellingPrice ??
+        p.mrp ??
+        p.details?.[0]?.salePrice ??
+        (typeof p.profitAmount === 'number' && typeof p.purchasePrice === 'number'
+          ? p.purchasePrice + p.profitAmount
+          : undefined);
+
+      const sourceSalePrice = typeof rawSalePrice === 'number' ? rawSalePrice : parseFloat(String(rawSalePrice || ''));
+      if (!sourceSalePrice || isNaN(sourceSalePrice) || sourceSalePrice <= 0) continue;
+
+      const standardFactor: Record<number, number> = { 180: 1, 375: 2, 750: 4 };
+      const targetFactor = standardFactor[targetMl];
+      const sourceFactor = standardFactor[sourceMl];
+      const ratio =
+        targetFactor && sourceFactor
+          ? targetFactor / sourceFactor
+          : targetMl / sourceMl;
+
+      const suggestedPrice = Math.round(sourceSalePrice * ratio);
+      return {
+        suggestedPrice,
+        sourceSku: p.SKU,
+        sourceSize: `${sourceMl}ML`,
+        sourceSalePrice,
+      };
+    }
+
+    return null;
+  }, [createProductRowIndex, newProductForm.SKU, newProductForm.size, productMaster]);
+
+  const handleCreateProductSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (createProductRowIndex === null) return;
+
+    const sku = newProductForm.SKU.trim();
+    const category = newProductForm.category.trim();
+    const brand = newProductForm.brand.trim();
+    const size = newProductForm.size.trim().toUpperCase();
+    const purchasePrice = parseFloat(newProductForm.purchasePrice);
+    const salePrice = parseFloat(newProductForm.salePrice);
+    const profitAmount = parseFloat(newProductForm.profitAmount);
+    const stock = parseFloat(newProductForm.stock);
+
+    if (!sku || !category || !brand || !size || isNaN(purchasePrice) || isNaN(salePrice) || isNaN(profitAmount)) {
+      toast({
+        variant: "destructive",
+        title: "Validation Error",
+        description: "Please fill in all required product fields with valid numbers.",
+      });
+      return;
+    }
+
+    const token = sessionStorage.getItem('accessToken');
+    if (!token) {
+      router.push('/login');
+      return;
+    }
+
+    setIsCreatingProduct(true);
+    try {
+      const payload = {
+        details: [
+          {
+            size,
+            salePrice,
+            profitAmount,
+            purchasePrice,
+            stock: isNaN(stock) ? 0 : stock,
+          },
+        ],
+        SKU: sku,
+        category,
+        brand,
+      };
+
+      const response = await fetch('https://tnfl2-cb6ea45c64b3.herokuapp.com/services/productmaster', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`,
+        },
+        body: JSON.stringify(payload),
+      });
+
+      if (!response.ok) {
+        if (response.status === 401) {
+          sessionStorage.removeItem('accessToken');
+          router.push('/login');
+          return;
+        }
+        const errData = await response.json().catch(() => ({}));
+        throw new Error(errData.message || 'Failed to create product.');
+      }
+
+      toast({
+        title: "Product Created",
+        description: `"${sku}" has been added to Product Master.`,
+      });
+
+      const createdProduct: ProductMasterItem = {
+        SKU: sku,
+        stock: isNaN(stock) ? 0 : stock,
+        purchasePrice,
+        category,
+        brand,
+      };
+
+      const targetIndex = createProductRowIndex;
+      setCreateProductRowIndex(null);
+      handleSelectProduct(targetIndex, createdProduct);
+      await fetchData();
+    } catch (error: any) {
+      toast({
+        variant: "destructive",
+        title: "Create Product Failed",
+        description: error.message || "Could not create product.",
+      });
+    } finally {
+      setIsCreatingProduct(false);
     }
   };
 
@@ -2524,6 +2725,195 @@ export default function PurchasePage() {
                             </DialogContent>
                         </Dialog>
 
+                        <Dialog open={createProductRowIndex !== null} onOpenChange={(open) => { if (!open && !isCreatingProduct) setCreateProductRowIndex(null); }}>
+                            <DialogContent className="sm:max-w-[480px]">
+                                <DialogHeader>
+                                    <DialogTitle className="flex items-center gap-2">
+                                        <Plus className="h-5 w-5 text-primary" />
+                                        Create New Product
+                                    </DialogTitle>
+                                    <DialogDescription>
+                                        Add this unmatched item to Product Master and link it to the current row.
+                                    </DialogDescription>
+                                </DialogHeader>
+                                <form onSubmit={handleCreateProductSubmit} className="space-y-4 py-1">
+                                    <div className="space-y-1.5">
+                                        <Label htmlFor="new-prod-sku">SKU</Label>
+                                        <Input
+                                            id="new-prod-sku"
+                                            value={newProductForm.SKU}
+                                            onChange={(e) => setNewProductForm(prev => ({ ...prev, SKU: e.target.value }))}
+                                            placeholder="e.g. Brand Name-180ML"
+                                            required
+                                            disabled={isCreatingProduct}
+                                        />
+                                    </div>
+                                    <div className="grid grid-cols-3 gap-3">
+                                        <div className="space-y-1.5">
+                                            <Label htmlFor="new-prod-category">Category</Label>
+                                            <Input
+                                                id="new-prod-category"
+                                                list="category-options"
+                                                value={newProductForm.category}
+                                                onChange={(e) => setNewProductForm(prev => ({ ...prev, category: e.target.value }))}
+                                                placeholder="Liquor"
+                                                required
+                                                disabled={isCreatingProduct}
+                                            />
+                                            <datalist id="category-options">
+                                                <option value="Liquor" />
+                                                <option value="Beer" />
+                                                <option value="Wine" />
+                                            </datalist>
+                                        </div>
+                                        <div className="space-y-1.5">
+                                            <Label htmlFor="new-prod-brand">Brand</Label>
+                                            <Input
+                                                id="new-prod-brand"
+                                                list="brand-options"
+                                                value={newProductForm.brand}
+                                                onChange={(e) => setNewProductForm(prev => ({ ...prev, brand: e.target.value }))}
+                                                placeholder="RUM"
+                                                required
+                                                disabled={isCreatingProduct}
+                                            />
+                                            <datalist id="brand-options">
+                                                <option value="BRANDY" />
+                                                <option value="WHISKY" />
+                                                <option value="RUM" />
+                                                <option value="VODKA" />
+                                                <option value="GIN" />
+                                                <option value="BEER" />
+                                                <option value="WINE" />
+                                            </datalist>
+                                        </div>
+                                        <div className="space-y-1.5">
+                                            <Label htmlFor="new-prod-size">Size</Label>
+                                            <Input
+                                                id="new-prod-size"
+                                                value={newProductForm.size}
+                                                onChange={(e) => setNewProductForm(prev => ({ ...prev, size: e.target.value }))}
+                                                placeholder="180ML"
+                                                required
+                                                disabled={isCreatingProduct}
+                                            />
+                                        </div>
+                                    </div>
+                                    <div className="grid grid-cols-2 gap-3">
+                                        <div className="space-y-1.5">
+                                            <Label htmlFor="new-prod-purchase">Purchase Price</Label>
+                                            <Input
+                                                id="new-prod-purchase"
+                                                type="number"
+                                                step="any"
+                                                value={newProductForm.purchasePrice}
+                                                onChange={(e) => {
+                                                    const val = e.target.value;
+                                                    setNewProductForm(prev => {
+                                                        const p = parseFloat(val);
+                                                        const s = parseFloat(prev.salePrice);
+                                                        const profit = !isNaN(p) && !isNaN(s) ? (s - p).toFixed(2) : prev.profitAmount;
+                                                        return { ...prev, purchasePrice: val, profitAmount: profit };
+                                                    });
+                                                }}
+                                                placeholder="100"
+                                                required
+                                                disabled={isCreatingProduct}
+                                            />
+                                        </div>
+                                        <div className="space-y-1.5">
+                                            <Label htmlFor="new-prod-sale">Sale Price</Label>
+                                            <Input
+                                                id="new-prod-sale"
+                                                type="number"
+                                                step="any"
+                                                value={newProductForm.salePrice}
+                                                onChange={(e) => {
+                                                    const val = e.target.value;
+                                                    setNewProductForm(prev => {
+                                                        const s = parseFloat(val);
+                                                        const p = parseFloat(prev.purchasePrice);
+                                                        const profit = !isNaN(s) && !isNaN(p) ? (s - p).toFixed(2) : prev.profitAmount;
+                                                        return { ...prev, salePrice: val, profitAmount: profit };
+                                                    });
+                                                }}
+                                                placeholder="120"
+                                                required
+                                                disabled={isCreatingProduct}
+                                            />
+                                            {salePriceSuggestion && (
+                                                <button
+                                                    type="button"
+                                                    onClick={() => {
+                                                        const suggested = String(salePriceSuggestion.suggestedPrice);
+                                                        const p = parseFloat(newProductForm.purchasePrice);
+                                                        const profit = !isNaN(p)
+                                                            ? (salePriceSuggestion.suggestedPrice - p).toFixed(2)
+                                                            : newProductForm.profitAmount;
+                                                        setNewProductForm(prev => ({
+                                                            ...prev,
+                                                            salePrice: suggested,
+                                                            profitAmount: profit,
+                                                        }));
+                                                    }}
+                                                    className="text-[11px] text-left text-primary hover:underline font-medium flex items-center gap-1"
+                                                    title="Click to apply suggested sale price"
+                                                >
+                                                    Suggested: ₹{salePriceSuggestion.suggestedPrice} (from {salePriceSuggestion.sourceSku} @ ₹{salePriceSuggestion.sourceSalePrice})
+                                                </button>
+                                            )}
+                                        </div>
+                                    </div>
+                                    <div className="grid grid-cols-2 gap-3">
+                                        <div className="space-y-1.5">
+                                            <Label htmlFor="new-prod-profit">Profit Amount</Label>
+                                            <Input
+                                                id="new-prod-profit"
+                                                type="number"
+                                                step="any"
+                                                value={newProductForm.profitAmount}
+                                                onChange={(e) => setNewProductForm(prev => ({ ...prev, profitAmount: e.target.value }))}
+                                                placeholder="20"
+                                                required
+                                                disabled={isCreatingProduct}
+                                            />
+                                        </div>
+                                        <div className="space-y-1.5">
+                                            <Label htmlFor="new-prod-stock">Stock</Label>
+                                            <Input
+                                                id="new-prod-stock"
+                                                type="number"
+                                                value={newProductForm.stock}
+                                                onChange={(e) => setNewProductForm(prev => ({ ...prev, stock: e.target.value }))}
+                                                placeholder="0"
+                                                disabled={isCreatingProduct}
+                                            />
+                                        </div>
+                                    </div>
+                                    <DialogFooter>
+                                        <Button
+                                            type="button"
+                                            variant="outline"
+                                            onClick={() => setCreateProductRowIndex(null)}
+                                            disabled={isCreatingProduct}
+                                        >
+                                            Cancel
+                                        </Button>
+                                        <Button type="submit" disabled={isCreatingProduct}>
+                                            {isCreatingProduct ? (
+                                                <>
+                                                    <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                                                    Creating...
+                                                </>
+                                            ) : (
+                                                'Create Product'
+                                            )}
+                                        </Button>
+                                    </DialogFooter>
+                                </form>
+                            </DialogContent>
+                        </Dialog>
+
                         {sheetLink && (
                             <Button
                                 variant="outline"
@@ -2927,9 +3317,23 @@ export default function PurchasePage() {
                                       <TableCell className="text-right">{item.totalValue}</TableCell>
                                       <TableCell>
                                           <div className="flex flex-col gap-1 items-start">
-                                              <Badge variant={item.matchStatus === 'found' ? 'default' : 'destructive'} className={item.matchStatus === 'found' ? 'bg-green-600' : ''}>
-                                                  {item.matchStatus === 'found' ? 'Found' : 'Not Found'}
-                                              </Badge>
+                                              <div className="flex items-center gap-1.5">
+                                                <Badge variant={item.matchStatus === 'found' ? 'default' : 'destructive'} className={item.matchStatus === 'found' ? 'bg-green-600' : ''}>
+                                                    {item.matchStatus === 'found' ? 'Found' : 'Not Found'}
+                                                </Badge>
+                                                {item.matchStatus === 'not found' && (
+                                                  <Button
+                                                    type="button"
+                                                    size="icon"
+                                                    variant="outline"
+                                                    className="h-6 w-6 border-primary/40 text-primary hover:bg-primary/10"
+                                                    onClick={() => handleOpenCreateProduct(index)}
+                                                    title="Create new product in Product Master"
+                                                  >
+                                                    <Plus className="h-3.5 w-3.5" />
+                                                  </Button>
+                                                )}
+                                              </div>
                                               {isDuplicate && (
                                                 <Button
                                                   size="sm"
