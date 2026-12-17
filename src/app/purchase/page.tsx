@@ -1,7 +1,7 @@
 
 'use client';
 
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import { Textarea } from '@/components/ui/textarea';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle, CardFooter } from '@/components/ui/card';
 import {
@@ -24,7 +24,7 @@ import { Checkbox } from '@/components/ui/checkbox';
 import { Calendar } from '@/components/ui/calendar';
 import { Progress } from '@/components/ui/progress';
 import Link from 'next/link';
-import { CalendarIcon, Sheet, Check, ChevronsUpDown, Loader2, KeyRound, Database, Trash2, RefreshCw, ArrowUpRight, ArrowDownRight, AlertCircle, Save, Layers, GitMerge, Plus } from 'lucide-react';
+import { CalendarIcon, Sheet, Check, ChevronsUpDown, Loader2, KeyRound, Database, Trash2, RefreshCw, ArrowUpRight, ArrowDownRight, AlertCircle, Save, Layers, GitMerge, Plus, Upload } from 'lucide-react';
 import {
   Tooltip,
   TooltipContent,
@@ -44,6 +44,7 @@ import { format } from 'date-fns';
 import { cn } from '@/lib/utils';
 import { useUserStore, isShopThree } from '@/app/lib/user-store';
 import Header from '@/components/layout/header';
+import { extractTextFromInvoiceFile, parseTasmacOcrText } from '@/lib/invoice-ocr';
 import {
   Command,
   CommandEmpty,
@@ -178,6 +179,9 @@ export default function PurchasePage() {
 
   const [createProductRowIndex, setCreateProductRowIndex] = useState<number | null>(null);
   const [isCreatingProduct, setIsCreatingProduct] = useState(false);
+  const [isOcrProcessing, setIsOcrProcessing] = useState(false);
+  const [ocrStatus, setOcrStatus] = useState('');
+  const invoiceFileInputRef = useRef<HTMLInputElement | null>(null);
   const [newProductForm, setNewProductForm] = useState({
     SKU: '',
     category: 'Liquor',
@@ -716,6 +720,7 @@ export default function PurchasePage() {
 
     const lines = pastedData.trim().split('\n');
     const items: PurchaseItem[] = [];
+    const parsedRows: string[][] = [];
 
     // Skip header line if present
     const startIndex = lines[0].toLowerCase().includes('brand name') ? 1 : 0;
@@ -725,6 +730,35 @@ export default function PurchasePage() {
         if (columns.length === 1 && lines[i].includes('  ')) {
             columns = lines[i].split(/ {2,}|\t/).map(c => c.trim());
         }
+        if (columns.length >= 7) {
+            parsedRows.push(columns);
+        }
+    }
+
+    // Fallback: parse single-line / PDF copy-pasted TASMAC indent text
+    if (parsedRows.length === 0) {
+        const cleanedText = pastedData
+            .replace(/\(C\)\s*Copyright\s+\d{4}\s+Tamil Nadu State Marketing Corporation[\s\S]*?https?:\/\/\S+\s+\d+\/\d+/gi, ' ')
+            .replace(/\s+/g, ' ')
+            .trim();
+
+        const rowRegex = /(?:^|\s)(\d{1,3})\s+([A-Za-z0-9].*?)\s+(\d+\s*(?:ml|ltr|l))\s+([\d,]+(?:\.\d+)?)\s+([\d,]+(?:\.\d+)?)\s+([\d,]+(?:\.\d+)?)\s+([\d,]+(?:\.\d+)?)(?=\s|$)/gi;
+        let match: RegExpExecArray | null;
+        while ((match = rowRegex.exec(cleanedText)) !== null) {
+            parsedRows.push([
+                match[1],
+                match[2],
+                match[3],
+                match[4],
+                match[5],
+                match[6],
+                match[7],
+            ]);
+        }
+    }
+
+    for (let i = 0; i < parsedRows.length; i++) {
+        const columns = parsedRows[i];
 
         if (columns.length >= 7) { // We need at least 7 columns to get Total Value
             const srNo = columns[0]?.trim();
@@ -1407,6 +1441,64 @@ export default function PurchasePage() {
     }
   };
 
+  const handleInvoiceFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    setIsOcrProcessing(true);
+    setOcrStatus('Starting OCR...');
+    try {
+      const rawText = await extractTextFromInvoiceFile(file, (status, pct) => {
+        setOcrStatus(pct !== undefined ? `${status} (${pct}%)` : status);
+      });
+      const parsed = parseTasmacOcrText(rawText);
+
+      if (parsed.invoiceNo) {
+        setBillNumber(parsed.invoiceNo);
+      }
+      if (parsed.invoiceDate) {
+        const parts = parsed.invoiceDate.split(/[-\/]/);
+        if (parts.length === 3) {
+          const day = parseInt(parts[0], 10);
+          const month = parseInt(parts[1], 10) - 1;
+          const year = parseInt(parts[2], 10);
+          const d = new Date(year, month, day);
+          if (!isNaN(d.getTime())) {
+            setBillDate(d);
+          }
+        }
+      }
+      if (parsed.netAmount) {
+        setActualBillValue(parsed.netAmount);
+      }
+
+      if (parsed.itemCount > 0) {
+        setPastedData(parsed.tsvText);
+        toast({
+          title: "Invoice Parsed (OCR)",
+          description: `Extracted ${parsed.itemCount} item(s)${parsed.invoiceNo ? ` from Bill ${parsed.invoiceNo}` : ''}. Please review before submitting.`,
+        });
+      } else {
+        setPastedData(parsed.rawText);
+        toast({
+          variant: "destructive",
+          title: "No Table Rows Detected",
+          description: "OCR text was placed in the paste box so you can review or adjust it manually.",
+        });
+      }
+    } catch (error: any) {
+      toast({
+        variant: "destructive",
+        title: "Invoice Upload Failed",
+        description: error.message || "Could not read the uploaded PDF/image.",
+      });
+    } finally {
+      setIsOcrProcessing(false);
+      setOcrStatus('');
+    }
+  };
+
 
   const totalQty = parsedItems.reduce((acc, item) => {
     const value = parseFloat(item.qty);
@@ -2015,6 +2107,32 @@ export default function PurchasePage() {
                                 </Link>
                             </Button>
                         )}
+                        <input
+                            ref={invoiceFileInputRef}
+                            type="file"
+                            accept=".pdf,image/*"
+                            className="hidden"
+                            onChange={handleInvoiceFileUpload}
+                        />
+                        <Button
+                            type="button"
+                            variant="outline"
+                            onClick={() => invoiceFileInputRef.current?.click()}
+                            disabled={isOcrProcessing}
+                            className="font-semibold"
+                        >
+                            {isOcrProcessing ? (
+                                <>
+                                    <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                                    {ocrStatus || 'Reading PDF...'}
+                                </>
+                            ) : (
+                                <>
+                                    <Upload className="mr-2 h-4 w-4" />
+                                    Upload PDF / Image
+                                </>
+                            )}
+                        </Button>
                         <Dialog open={isFetchDialogOpen} onOpenChange={(open) => {
                             setIsFetchDialogOpen(open);
                             if (!open) {
