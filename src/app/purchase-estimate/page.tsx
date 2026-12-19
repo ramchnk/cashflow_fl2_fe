@@ -201,7 +201,7 @@ export default function PurchaseEstimatePage() {
             toast({
               variant: "destructive",
               title: "Session Expired",
-              description: "Please login again.", s
+              description: "Please login again.",
             });
             sessionStorage.removeItem('accessToken');
             router.push('/login');

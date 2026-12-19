@@ -14,9 +14,9 @@ import {
   TableFooter
 } from '@/components/ui/table';
 import Header from '@/components/layout/header';
-import { Printer, Camera, CalendarIcon } from 'lucide-react';
+import { Printer, Camera, CalendarIcon, RotateCcw } from 'lucide-react';
 import { getPartyDetails } from '@/app/lib/parties';
-import { format, startOfDay, endOfDay } from 'date-fns';
+import { format, startOfDay, endOfDay, isToday, subDays } from 'date-fns';
 import { useToast } from '@/hooks/use-toast';
 import { useRouter } from 'next/navigation';
 import { useUserStore } from '@/app/lib/user-store';
@@ -48,8 +48,24 @@ interface ApiSaleItem {
     otherIncomeNaretion?: string;
 }
 
+interface ApiSaleProductItem {
+    SKU: string;
+    closingStock?: number;
+    sales?: number;
+    totalSaleAmount?: number;
+    profitAmount?: number;
+    purchasePrice?: number;
+    salePrice?: number;
+}
+
+interface ApiProductMasterItem {
+    SKU: string;
+    purchasePrice?: number;
+    stock?: number;
+}
+
 interface ApiBankChargeItem {
-  date: number;
+  date: number | { $numberLong: string };
   toAccount: string;
   amount: number;
   toAccountOpeningBalance: number;
@@ -79,8 +95,14 @@ interface PLReportData {
 
 function CashFlowReport({ shopName, token }: { shopName: string | null, token: string | null}) {
     const [balances, setBalances] = useState<Balances>({});
+    const [liveBalances, setLiveBalances] = useState<Balances>({});
     const [investAmount, setInvestAmount] = useState(0);
     const [isLoading, setIsLoading] = useState(true);
+    const [selectedDate, setSelectedDate] = useState<Date | undefined>(undefined);
+    const [isDatePickerOpen, setIsDatePickerOpen] = useState(false);
+    const [activeReportDate, setActiveReportDate] = useState<Date | null>(null);
+    const [isDateLoading, setIsDateLoading] = useState(false);
+    const [stockNote, setStockNote] = useState<string | null>(null);
     const { setShopName, setShopNumber } = useUserStore();
     const { toast } = useToast();
     const router = useRouter();
@@ -103,6 +125,7 @@ function CashFlowReport({ shopName, token }: { shopName: string | null, token: s
                 if (response.ok) {
                     const data = await response.json();
                     if (data.account && data.account.cashFlow) {
+                        setLiveBalances(data.account.cashFlow);
                         setBalances(data.account.cashFlow);
                     } else {
                         throw new Error('Account cashFlow not found in response.');
@@ -144,15 +167,233 @@ function CashFlowReport({ shopName, token }: { shopName: string | null, token: s
         fetchAccountInfo();
     }, [router, setShopName, toast, token, shopName]);
 
+    const parseTxTimestamp = (rawDate: number | { $numberLong: string }): number => {
+        if (typeof rawDate === 'object' && rawDate !== null && '$numberLong' in rawDate) {
+            return parseInt(rawDate.$numberLong, 10) || 0;
+        }
+        return typeof rawDate === 'string' ? parseInt(rawDate, 10) || 0 : Number(rawDate) || 0;
+    };
+
+    const handleResetToLive = () => {
+        setSelectedDate(undefined);
+        setActiveReportDate(null);
+        setStockNote(null);
+        setBalances(liveBalances);
+    };
+
+    const handleGetDateReport = async (targetDate?: Date) => {
+        const dateToFetch = targetDate ?? selectedDate;
+        if (!dateToFetch || isToday(dateToFetch)) {
+            setBalances(liveBalances);
+            setActiveReportDate(null);
+            setStockNote(null);
+            toast({
+                title: 'Live Balances',
+                description: 'Showing live balances for today.',
+            });
+            return;
+        }
+
+        if (!token) {
+            router.push('/login');
+            return;
+        }
+
+        setIsDateLoading(true);
+        setStockNote(null);
+
+        try {
+            const dayStart = Math.floor(startOfDay(dateToFetch).getTime() / 1000);
+            const dayEnd = Math.floor(endOfDay(dateToFetch).getTime() / 1000);
+            const nowTime = Math.floor(Date.now() / 1000);
+            const lookbackStart = Math.floor(startOfDay(subDays(dateToFetch, 30)).getTime() / 1000);
+            const headers = { 'Authorization': `Bearer ${token}` };
+
+            const nonStockAccounts = Object.keys(liveBalances).filter((key) => {
+                const lower = key.toLowerCase();
+                return lower !== 'stock' && lower !== 'expenses' && lower !== 'addition';
+            });
+
+            const salesUrl = `https://tnfl2-cb6ea45c64b3.herokuapp.com/services/sales?startDate=${lookbackStart}&endDate=${dayEnd}`;
+            const productMasterUrl = 'https://tnfl2-cb6ea45c64b3.herokuapp.com/services/productmaster';
+
+            const apiCalls = [
+                fetch(salesUrl, { method: 'GET', headers }),
+                fetch(productMasterUrl, { method: 'GET', headers }),
+                ...nonStockAccounts.map((account) =>
+                    fetch(
+                        `https://tnfl2-cb6ea45c64b3.herokuapp.com/services/cashflow?type=${account}&startDate=${dayEnd + 1}&endDate=${nowTime}`,
+                        { method: 'GET', headers }
+                    )
+                ),
+            ];
+
+            const responses = await Promise.all(apiCalls);
+
+            for (const response of responses) {
+                if (!response.ok) {
+                    if (response.status === 401) {
+                        toast({
+                            variant: 'destructive',
+                            title: 'Session Expired',
+                            description: 'Please login again.',
+                        });
+                        sessionStorage.removeItem('accessToken');
+                        router.push('/login');
+                        return;
+                    }
+                    const errorData = await response.json().catch(() => ({}));
+                    throw new Error(errorData.message || 'Failed to fetch historical report data.');
+                }
+            }
+
+            const [salesResponse, pmResponse, ...cashflowResponses] = responses;
+            const salesResult: { data?: ApiSaleItem[] } = await salesResponse.json();
+            const pmResult: { productList?: ApiProductMasterItem[] } = await pmResponse.json();
+
+            const historicalBalances: Balances = { ...liveBalances };
+
+            for (let i = 0; i < nonStockAccounts.length; i++) {
+                const account = nonStockAccounts[i];
+                const cfResult: { transactions?: ApiBankChargeItem[] } = await cashflowResponses[i].json();
+                const transactions = cfResult.transactions || [];
+
+                if (transactions.length === 0) {
+                    historicalBalances[account] = liveBalances[account] ?? 0;
+                    continue;
+                }
+
+                // Find oldest transaction after dayEnd; for ties, prefer later index (API returns newest-first)
+                let firstTx = transactions[transactions.length - 1];
+                let firstTs = parseTxTimestamp(firstTx.date);
+                for (let j = transactions.length - 2; j >= 0; j--) {
+                    const tx = transactions[j];
+                    const ts = parseTxTimestamp(tx.date);
+                    if (ts < firstTs) {
+                        firstTs = ts;
+                        firstTx = tx;
+                    }
+                }
+
+                if (firstTx.fromAccount?.toLowerCase() === account.toLowerCase()) {
+                    historicalBalances[account] = firstTx.fromAccountOpeningBalance;
+                } else if (firstTx.toAccount?.toLowerCase() === account.toLowerCase()) {
+                    historicalBalances[account] = firstTx.toAccountOpeningBalance;
+                } else {
+                    historicalBalances[account] = liveBalances[account] ?? 0;
+                }
+            }
+
+            // Compute historical stock value from selected date's sales detail (closingStock * purchasePrice)
+            const stockKey = Object.keys(liveBalances).find((k) => k.toLowerCase() === 'stock') || 'stock';
+            const candidateSales = (salesResult.data || []).filter((s) => s.timeCreatedAt <= dayEnd);
+            let latestSale: ApiSaleItem | null = null;
+            for (const s of candidateSales) {
+                if (!latestSale || s.timeCreatedAt > latestSale.timeCreatedAt) {
+                    latestSale = s;
+                }
+            }
+
+            const pmPriceMap = new Map<string, number>();
+            (pmResult.productList || []).forEach((p) => {
+                if (p?.SKU) {
+                    pmPriceMap.set(p.SKU.trim().toUpperCase(), Number(p.purchasePrice) || 0);
+                }
+            });
+
+            if (latestSale) {
+                const saleId = typeof latestSale._id === 'string' ? latestSale._id : latestSale._id?.$oid;
+                if (!saleId) {
+                    throw new Error('Could not determine sale ID for the selected date.');
+                }
+
+                const saleDetailResponse = await fetch(
+                    `https://tnfl2-cb6ea45c64b3.herokuapp.com/services/sales/id?id=${saleId}`,
+                    { method: 'GET', headers }
+                );
+
+                if (!saleDetailResponse.ok) {
+                    if (saleDetailResponse.status === 401) {
+                        toast({
+                            variant: 'destructive',
+                            title: 'Session Expired',
+                            description: 'Please login again.',
+                        });
+                        sessionStorage.removeItem('accessToken');
+                        router.push('/login');
+                        return;
+                    }
+                    const errorData = await saleDetailResponse.json().catch(() => ({}));
+                    throw new Error(errorData.message || 'Failed to fetch sale details for stock calculation.');
+                }
+
+                const saleDetailResult: { data?: { productList?: ApiSaleProductItem[] } } = await saleDetailResponse.json();
+                const productList = saleDetailResult.data?.productList || [];
+
+                let stockValue = 0;
+                for (const item of productList) {
+                    const closingStock = Number(item.closingStock) || 0;
+                    if (closingStock <= 0) continue;
+
+                    let purchasePrice = 0;
+                    if (typeof item.purchasePrice === 'number' && item.purchasePrice > 0) {
+                        purchasePrice = item.purchasePrice;
+                    } else if (
+                        Number(item.sales) > 0 &&
+                        typeof item.totalSaleAmount === 'number' &&
+                        typeof item.profitAmount === 'number'
+                    ) {
+                        purchasePrice = (item.totalSaleAmount - item.profitAmount) / Number(item.sales);
+                    } else {
+                        purchasePrice = pmPriceMap.get((item.SKU || '').trim().toUpperCase()) ?? 0;
+                    }
+
+                    stockValue += closingStock * purchasePrice;
+                }
+
+                historicalBalances[stockKey] = stockValue;
+
+                if (latestSale.timeCreatedAt < dayStart) {
+                    setStockNote(
+                        `No sale recorded on ${format(dateToFetch, 'dd MMM yyyy')}; stock is calculated from the last sale on ${format(new Date(latestSale.timeCreatedAt * 1000), 'dd MMM yyyy')}.`
+                    );
+                }
+            } else {
+                historicalBalances[stockKey] = liveBalances[stockKey] ?? 0;
+                setStockNote(
+                    `No sales record found within 30 days prior to ${format(dateToFetch, 'dd MMM yyyy')}; showing current live stock.`
+                );
+            }
+
+            setBalances(historicalBalances);
+            setActiveReportDate(dateToFetch);
+            toast({
+                title: 'Report Loaded',
+                description: `Showing closing balances as of ${format(dateToFetch, 'dd MMM yyyy')}.`,
+            });
+        } catch (error: any) {
+            toast({
+                variant: 'destructive',
+                title: 'An Error Occurred',
+                description: error.message || 'Could not fetch historical profit calculation.',
+            });
+        } finally {
+            setIsDateLoading(false);
+        }
+    };
+
     const handlePrint = () => {
         const printContent = document.getElementById('report-content-cashflow');
         if (printContent) {
             const originalContents = document.body.innerHTML;
+            const dateLabel = activeReportDate
+                ? `As of ${format(activeReportDate, 'dd MMM yyyy')}`
+                : format(new Date(), 'MMMM-yyyy');
             const header = `
                 <div style="text-align: center; margin-bottom: 20px;">
                     <h1 style="font-size: 1.5rem; font-weight: bold; color: #3F51B5;">MONTHLY PROFIT CALCULATION</h1>
                     <h2 style="font-size: 1.25rem; font-weight: 600;">${shopName || "Gobi's Shop"}</h2>
-                    <p style="font-size: 1rem;">${format(new Date(), 'MMMM-yyyy')}</p>
+                    <p style="font-size: 1rem;">${dateLabel}</p>
                 </div>
             `;
             document.body.innerHTML = header + printContent.innerHTML;
@@ -165,15 +406,20 @@ function CashFlowReport({ shopName, token }: { shopName: string | null, token: s
     const handleCapture = () => {
         const reportCard = document.getElementById('report-card-cashflow');
         if (reportCard) {
+            const stockNoteEl = reportCard.querySelector('#cashflow-stock-note') as HTMLElement | null;
             const buttons = reportCard.querySelectorAll('button');
+            if (stockNoteEl) stockNoteEl.style.display = 'none';
             buttons.forEach(btn => btn.style.visibility = 'hidden');
 
             html2canvas(reportCard, { useCORS: true, scale: 2 })
                 .then(canvas => {
                     const link = document.createElement('a');
-                    link.download = `monthly-profit-report-cashflow-${format(new Date(), 'yyyy-MM-dd')}.png`;
+                    link.download = `monthly-profit-report-cashflow-${format(activeReportDate || new Date(), 'yyyy-MM-dd')}.png`;
                     link.href = canvas.toDataURL('image/png');
                     link.click();
+                })
+                .finally(() => {
+                    if (stockNoteEl) stockNoteEl.style.display = '';
                     buttons.forEach(btn => btn.style.visibility = 'visible');
                 });
         }
@@ -191,7 +437,7 @@ function CashFlowReport({ shopName, token }: { shopName: string | null, token: s
     const detailsOrder = ['stock', 'CashInHand', 'CashInOffice'];
     const reportBalances = { ...balances };
 
-    if (reportBalances.readyToCollect) {
+    if (reportBalances.readyToCollect !== undefined) {
         reportBalances.CashInOffice = reportBalances.readyToCollect;
     }
     
@@ -233,20 +479,65 @@ function CashFlowReport({ shopName, token }: { shopName: string | null, token: s
                     <div className="text-center flex-shrink-0">
                         <CardTitle className="text-xl text-primary font-bold">MONTHLY PROFIT CALCULATION</CardTitle>
                         <CardDescription className="text-lg font-semibold">{shopName || "Gobi's Shop"}</CardDescription>
-                        <CardDescription className="text-md">{format(new Date(), 'MMMM-yyyy')}</CardDescription>
+                        <CardDescription className="text-md">
+                            {activeReportDate ? `As of ${format(activeReportDate, 'dd MMM yyyy')}` : format(new Date(), 'MMMM-yyyy')}
+                        </CardDescription>
                     </div>
                     <div className="flex-grow flex justify-end gap-2">
-                        <Button onClick={handleCapture} variant="outline" size="icon" className="print-hidden" disabled={isLoading}>
+                        {activeReportDate && (
+                            <Button
+                                onClick={handleResetToLive}
+                                variant="outline"
+                                size="icon"
+                                className="print-hidden"
+                                title="Reset to Live (Today)"
+                                disabled={isDateLoading}
+                            >
+                                <RotateCcw className="h-5 w-5" />
+                            </Button>
+                        )}
+                        <Popover open={isDatePickerOpen} onOpenChange={setIsDatePickerOpen}>
+                            <PopoverTrigger asChild>
+                                <Button
+                                    variant="outline"
+                                    size="icon"
+                                    className="print-hidden"
+                                    title={activeReportDate ? `As of ${format(activeReportDate, 'dd MMM yyyy')} (click to change)` : 'Select date'}
+                                    disabled={isLoading || isDateLoading}
+                                >
+                                    <CalendarIcon className="h-5 w-5" />
+                                </Button>
+                            </PopoverTrigger>
+                            <PopoverContent className="w-auto p-0" align="end">
+                                <Calendar
+                                    mode="single"
+                                    selected={selectedDate}
+                                    onSelect={(date) => {
+                                        setSelectedDate(date);
+                                        setIsDatePickerOpen(false);
+                                        if (date) handleGetDateReport(date);
+                                    }}
+                                    disabled={{ after: new Date() }}
+                                    initialFocus
+                                />
+                            </PopoverContent>
+                        </Popover>
+                        <Button onClick={handleCapture} variant="outline" size="icon" className="print-hidden" disabled={isLoading || isDateLoading}>
                             <Camera className="h-5 w-5"/>
                         </Button>
-                        <Button onClick={handlePrint} variant="outline" size="icon" className="print-hidden" disabled={isLoading}>
+                        <Button onClick={handlePrint} variant="outline" size="icon" className="print-hidden" disabled={isLoading || isDateLoading}>
                             <Printer className="h-5 w-5"/>
                         </Button>
                     </div>
                 </div>
             </CardHeader>
             <CardContent id="report-content-cashflow" className="pt-0 bg-background p-6">
-                {isLoading ? (
+                {stockNote && (
+                    <p id="cashflow-stock-note" className="text-xs text-muted-foreground text-center mb-3 print:hidden">
+                        {stockNote}
+                    </p>
+                )}
+                {isLoading || isDateLoading ? (
                     <div className="h-96 flex items-center justify-center">
                         <p>Loading Report...</p>
                     </div>
