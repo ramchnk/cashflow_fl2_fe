@@ -17,8 +17,8 @@ import { useRouter } from 'next/navigation';
 import { syncAccountInfo } from '@/app/lib/user-store';
 
 export default function LoginPage() {
-  const [email, setEmail] = useState('gobi_demo');
-  const [password, setPassword] = useState('12345');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const { toast } = useToast();
   const router = useRouter();
@@ -93,7 +93,7 @@ export default function LoginPage() {
               <Input
                 id="email"
                 type="text"
-                placeholder="gobi_demo"
+                placeholder="Enter username"
                 required
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}

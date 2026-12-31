@@ -36,9 +36,9 @@ export async function extractTextFromInvoiceFile(
     }
   }
 
-  // PDF handling via pdfjs-dist
+  // PDF handling via pdfjs-dist legacy build (compatible with older browsers like Chrome 109 / Win 7)
   onProgress?.('Loading PDF...', 0);
-  const pdfjsLib = await import('pdfjs-dist');
+  const pdfjsLib = await import('pdfjs-dist/legacy/build/pdf.mjs');
   pdfjsLib.GlobalWorkerOptions.workerSrc = '/pdf.worker.min.mjs';
 
   const arrayBuffer = await file.arrayBuffer();
@@ -113,12 +113,13 @@ export function parseTasmacOcrText(rawText: string): ParsedInvoiceResult {
   const joined = cleanedLines.join(' ');
 
   // Extract metadata
-  const invNoMatch = joined.match(/Invoice\s*No\s*:?\s*([A-Z0-9\/_-]+)/i);
-  const invDateMatch = joined.match(/Invoice\s*Date\s*:?\s*(\d{1,2}[-\/]\d{1,2}[-\/]\d{4})/i);
+  const invNoMatch = joined.match(/(?:Invoice\s*No|Indent\s*Number)\s*:?\s*([A-Z0-9\/_-]+)/i);
+  const invDateMatch = joined.match(/(?:Invoice|Indent)\s*Date\s*:?\s*(\d{1,2}[-\/]\d{1,2}[-\/]\d{4})/i);
   const netAmtMatch = joined.match(/Net\s*Amount\s*:?\s*[₹Rs.\s]*([\d,]+(?:\.\d+)?)/i);
 
   // Strip footer/header noise and merge into a single normalized stream for row extraction
   const stream = joined
+    .replace(/\(C\)\s*Copyright\s+\d{4}\s+Tamil Nadu State Marketing Corporation[\s\S]*?https?:\/\/\S+\s+\d+\/\d+/gi, ' ')
     .replace(/\(C\)\s*Copyright\s+\d{4}\s+Tamil Nadu State Marketing Corporation[\s\S]*?(?:reserved|\d+\/\d+)/gi, ' ')
     // Fix common OCR typos in pack sizes like "180m1", "75Oml", "180 ml"
     .replace(/\b(\d+)\s*[mM][lL1I]\b/g, '$1ml')
@@ -148,10 +149,10 @@ export function parseTasmacOcrText(rawText: string): ParsedInvoiceResult {
     tsvRows.push([srNo, brandName, packSize, rate, qty, addedValue, amount].join('\t'));
   }
 
-  // Pattern B fallback: 7-column TASMAC Indent
+  // Pattern B fallback: 7-column TASMAC Indent (require decimal on Amount so next row Sr.No isn't swallowed)
   if (tsvRows.length === 0) {
     const indentRowRegex =
-      /(?:^|\s)(\d{1,3})\s+([A-Za-z0-9].*?)\s+(\d+\s*(?:ml|ltr|l))\s+([\d,]+(?:\.\d+)?)\s+([\d,]+(?:\.\d+)?)\s+([\d,]+(?:\.\d+)?)\s+([\d,]+(?:\.\d+)?)(?=\s|$)/gi;
+      /(?:^|\s)(\d{1,3})\s+([A-Za-z0-9].*?)\s+(\d+\s*(?:ml|ltr|l))\s+([\d,]+(?:\.\d+)?)\s+([\d,]+(?:\.\d+)?)\s+([\d,]+(?:\.\d+)?)\s+([\d,]+\.\d+)(?=\s|$)/gi;
     while ((match = indentRowRegex.exec(stream)) !== null) {
       tsvRows.push([
         match[1],
@@ -161,6 +162,28 @@ export function parseTasmacOcrText(rawText: string): ParsedInvoiceResult {
         match[5],
         match[6],
         match[7],
+      ].join('\t'));
+    }
+  }
+
+  // Pattern C fallback: 6-column TASMAC Indent (Portrait print where Amount column is clipped off)
+  if (tsvRows.length === 0) {
+    // Strip clipped single/short Amount digit fragments sitting between AddedValue (.dd) and next row's Sr.No
+    const cStream = stream.replace(/(\d+\.\d{2})\s+\d{1,3}(?=\s+\d{1,3}(?!\d)\s+)/g, '$1');
+    const clippedIndentRegex =
+      /(?:^|\s)(\d{1,3})\s+([A-Za-z0-9].*?)\s+(\d+\s*(?:ml|ltr|l))\s+([\d,]+\.\d+)\s+([\d,]+(?:\.\d+)?)\s+([\d,]+\.\d+)(?=\s|$)/gi;
+    while ((match = clippedIndentRegex.exec(cStream)) !== null) {
+      const rateNum = parseFloat(match[4].replace(/,/g, '')) || 0;
+      const qtyNum = parseFloat(match[5].replace(/,/g, '')) || 0;
+      const computedAmount = (rateNum * qtyNum).toFixed(2);
+      tsvRows.push([
+        match[1],
+        match[2].trim(),
+        match[3].replace(/\s+/g, '').toLowerCase(),
+        match[4],
+        match[5],
+        match[6],
+        computedAmount,
       ].join('\t'));
     }
   }
