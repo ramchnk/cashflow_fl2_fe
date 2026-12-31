@@ -24,7 +24,7 @@ import { Checkbox } from '@/components/ui/checkbox';
 import { Calendar } from '@/components/ui/calendar';
 import { Progress } from '@/components/ui/progress';
 import Link from 'next/link';
-import { CalendarIcon, Sheet, Check, ChevronsUpDown, Loader2, KeyRound, Database, Trash2, RefreshCw, ArrowUpRight, ArrowDownRight, AlertCircle, Save, Layers, GitMerge, Plus, Upload } from 'lucide-react';
+import { CalendarIcon, Sheet, Check, ChevronsUpDown, Loader2, KeyRound, Database, Trash2, RefreshCw, ArrowUpRight, ArrowDownRight, AlertCircle, Save, Layers, GitMerge, Plus, Upload, Download } from 'lucide-react';
 import {
   Tooltip,
   TooltipContent,
@@ -182,6 +182,7 @@ export default function PurchasePage() {
   const [isOcrProcessing, setIsOcrProcessing] = useState(false);
   const [ocrStatus, setOcrStatus] = useState('');
   const invoiceFileInputRef = useRef<HTMLInputElement | null>(null);
+  const mappingFileInputRef = useRef<HTMLInputElement | null>(null);
   const [newProductForm, setNewProductForm] = useState({
     SKU: '',
     category: 'Liquor',
@@ -2068,6 +2069,220 @@ export default function PurchasePage() {
     }
   };
 
+  const triggerJsonDownload = (data: unknown, fileName: string) => {
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = fileName;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  };
+
+  const handleExportAllShopMappings = () => {
+    if (typeof window === 'undefined') return;
+    const shops: Record<string, Record<string, string>> = {};
+    let totalMappings = 0;
+
+    for (let i = 0; i < localStorage.length; i++) {
+      const storageKey = localStorage.key(i);
+      if (!storageKey || !storageKey.startsWith('tasmac_sku_mappings_')) continue;
+      try {
+        const raw = localStorage.getItem(storageKey);
+        const parsed = raw ? JSON.parse(raw) : null;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const validEntries: Record<string, string> = {};
+          for (const [k, v] of Object.entries(parsed)) {
+            if (typeof v === 'string') {
+              validEntries[k] = v;
+              totalMappings++;
+            }
+          }
+          if (Object.keys(validEntries).length > 0) {
+            shops[storageKey] = validEntries;
+          }
+        }
+      } catch {
+        // skip corrupted entry
+      }
+    }
+
+    const shopCount = Object.keys(shops).length;
+    if (shopCount === 0 || totalMappings === 0) {
+      toast({
+        variant: "destructive",
+        title: "Nothing to Export",
+        description: "No saved SKU mappings found in this browser.",
+      });
+      return;
+    }
+
+    const payload = {
+      type: 'all_shops_sku_mappings',
+      exportedAt: new Date().toISOString(),
+      shops,
+    };
+    const fileName = `sku-mappings-all-shops-${format(new Date(), 'yyyy-MM-dd')}.json`;
+    triggerJsonDownload(payload, fileName);
+
+    toast({
+      title: "Export Successful",
+      description: `Exported ${totalMappings} mapping(s) across ${shopCount} shop(s) to ${fileName}.`,
+    });
+  };
+
+  const handleExportCurrentShopMappings = () => {
+    const count = Object.keys(skuMappings).length;
+    if (count === 0) {
+      toast({
+        variant: "destructive",
+        title: "Nothing to Export",
+        description: "No saved SKU mappings found for the current shop.",
+      });
+      return;
+    }
+
+    const payload = {
+      type: 'single_shop_sku_mappings',
+      shopName: shopName || 'default',
+      exportedAt: new Date().toISOString(),
+      mappings: skuMappings,
+    };
+    const safeShop = (shopName || 'shop').replace(/[^a-zA-Z0-9_-]+/g, '_');
+    const fileName = `sku-mappings-${safeShop}-${format(new Date(), 'yyyy-MM-dd')}.json`;
+    triggerJsonDownload(payload, fileName);
+
+    toast({
+      title: "Export Successful",
+      description: `Exported ${count} mapping(s) for ${shopName || 'current shop'} to ${fileName}.`,
+    });
+  };
+
+  const handleImportMappingsJson = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (files.length === 0 || typeof window === 'undefined') return;
+
+    const mergeIntoStorageKey = (storageKey: string, incoming: Record<string, unknown>): number => {
+      let existing: Record<string, string> = {};
+      try {
+        const raw = localStorage.getItem(storageKey);
+        const parsed = raw ? JSON.parse(raw) : null;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          existing = parsed as Record<string, string>;
+        }
+      } catch {
+        existing = {};
+      }
+
+      const validIncoming: Record<string, string> = {};
+      for (const [k, v] of Object.entries(incoming)) {
+        if (typeof v === 'string') {
+          validIncoming[k] = v;
+        }
+      }
+      const incomingCount = Object.keys(validIncoming).length;
+      if (incomingCount > 0) {
+        const merged = { ...existing, ...validIncoming };
+        localStorage.setItem(storageKey, JSON.stringify(merged));
+      }
+      return incomingCount;
+    };
+
+    const currentStorageKey = `tasmac_sku_mappings_${shopName || 'default'}`;
+    const updatedShopKeys = new Set<string>();
+    let totalImported = 0;
+    let validFiles = 0;
+    let failedFiles = 0;
+
+    for (const file of files) {
+      try {
+        const text = await file.text();
+        const parsed = JSON.parse(text);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          failedFiles++;
+          continue;
+        }
+
+        let fileImported = 0;
+        if (
+          parsed.type === 'all_shops_sku_mappings' &&
+          parsed.shops &&
+          typeof parsed.shops === 'object' &&
+          !Array.isArray(parsed.shops)
+        ) {
+          for (const [storageKey, incomingMap] of Object.entries(parsed.shops)) {
+            if (
+              storageKey.startsWith('tasmac_sku_mappings_') &&
+              incomingMap &&
+              typeof incomingMap === 'object' &&
+              !Array.isArray(incomingMap)
+            ) {
+              const count = mergeIntoStorageKey(storageKey, incomingMap as Record<string, unknown>);
+              if (count > 0) {
+                updatedShopKeys.add(storageKey);
+                fileImported += count;
+              }
+            }
+          }
+        } else if (
+          parsed.type === 'single_shop_sku_mappings' &&
+          parsed.mappings &&
+          typeof parsed.mappings === 'object' &&
+          !Array.isArray(parsed.mappings)
+        ) {
+          const count = mergeIntoStorageKey(currentStorageKey, parsed.mappings as Record<string, unknown>);
+          if (count > 0) {
+            updatedShopKeys.add(currentStorageKey);
+            fileImported += count;
+          }
+        } else {
+          const count = mergeIntoStorageKey(currentStorageKey, parsed as Record<string, unknown>);
+          if (count > 0) {
+            updatedShopKeys.add(currentStorageKey);
+            fileImported += count;
+          }
+        }
+
+        if (fileImported > 0) {
+          validFiles++;
+          totalImported += fileImported;
+        } else {
+          failedFiles++;
+        }
+      } catch {
+        failedFiles++;
+      }
+    }
+
+    try {
+      const refreshedRaw = localStorage.getItem(currentStorageKey);
+      if (refreshedRaw) {
+        const refreshedParsed = JSON.parse(refreshedRaw);
+        if (refreshedParsed && typeof refreshedParsed === 'object' && !Array.isArray(refreshedParsed)) {
+          setSkuMappings(refreshedParsed);
+        }
+      }
+    } catch {
+      // ignore refresh parse error
+    }
+
+    if (totalImported > 0) {
+      toast({
+        title: "Mappings Merged",
+        description: `Merged ${totalImported} mapping(s) across ${updatedShopKeys.size} shop(s) from ${validFiles} file(s)${failedFiles > 0 ? ` (${failedFiles} skipped)` : ''}.`,
+      });
+    } else {
+      toast({
+        variant: "destructive",
+        title: "Import Failed",
+        description: "No valid SKU mappings found in the selected JSON file(s).",
+      });
+    }
+  };
+
   const handleDeleteMapping = (mappingKey: string) => {
     const newMappings = { ...skuMappings };
     delete newMappings[mappingKey];
@@ -2495,6 +2710,52 @@ export default function PurchasePage() {
                                 </DialogHeader>
                                 
                                 <div className="space-y-6 py-4">
+
+                                    {/* Export / Upload Mappings (Transfer Across Laptops) */}
+                                    <div className="space-y-2 border-b pb-4">
+                                        <h3 className="font-semibold text-sm">Export / Upload Mappings (Transfer Across Laptops)</h3>
+                                        <p className="text-xs text-muted-foreground">
+                                            Export all shops (or current shop) as JSON from each laptop, then upload one or multiple JSON files on the new laptop to merge them without overwriting existing mappings.
+                                        </p>
+                                        <input
+                                            ref={mappingFileInputRef}
+                                            type="file"
+                                            accept=".json,application/json"
+                                            multiple
+                                            className="hidden"
+                                            onChange={handleImportMappingsJson}
+                                        />
+                                        <div className="flex flex-wrap gap-2 pt-1">
+                                            <Button
+                                                type="button"
+                                                variant="outline"
+                                                size="sm"
+                                                onClick={handleExportAllShopMappings}
+                                            >
+                                                <Download className="mr-1.5 h-3.5 w-3.5" />
+                                                Export All Shops
+                                            </Button>
+                                            <Button
+                                                type="button"
+                                                variant="outline"
+                                                size="sm"
+                                                onClick={handleExportCurrentShopMappings}
+                                                disabled={Object.keys(skuMappings).length === 0}
+                                            >
+                                                <Download className="mr-1.5 h-3.5 w-3.5" />
+                                                Export Current Shop
+                                            </Button>
+                                            <Button
+                                                type="button"
+                                                variant="default"
+                                                size="sm"
+                                                onClick={() => mappingFileInputRef.current?.click()}
+                                            >
+                                                <Upload className="mr-1.5 h-3.5 w-3.5" />
+                                                Upload & Merge JSON
+                                            </Button>
+                                        </div>
+                                    </div>
 
                                     {/* Paste Bulk Mapping */}
                                     <div className="space-y-2 border-b pb-4">
